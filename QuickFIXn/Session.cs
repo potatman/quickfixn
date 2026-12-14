@@ -9,6 +9,8 @@ using QuickFix.Util;
 
 namespace QuickFix;
 
+// TODO for v2.0: reduce public interface
+
 /// <summary>
 /// The Session is the primary FIX abstraction for message communication.
 /// It performs sequencing and error recovery and represents a communication
@@ -20,9 +22,8 @@ namespace QuickFix;
 public class Session : IDisposable
 {
     private static readonly Dictionary<SessionID, Session> Sessions = new();
-    private static readonly HashSet<string> AdminMsgTypes = ["0", "A", "1", "2", "3", "4", "5"];
 
-    private readonly object _sync = new();
+    private readonly Lock _sync = new();
     private IResponder? _responder;
     private readonly SessionSchedule _schedule;
     private readonly SessionState _state;
@@ -721,6 +722,9 @@ public class Session : IDisposable
 
     protected void NextLogon(Message logon)
     {
+        bool shouldReset = false;
+        string resetReason = "";
+
         _state.ReceivedReset = logon.IsSetField(ResetSeqNumFlag.TAG) && logon.GetBoolean(ResetSeqNumFlag.TAG);
 
         if (_state.ReceivedReset)
@@ -728,17 +732,26 @@ public class Session : IDisposable
             Log.Log(LogLevel.Information, "Sequence numbers reset due to ResetSeqNumFlag=Y");
             if (!_state.SentReset)
             {
-                _state.Reset("Reset requested by counterparty");
+                shouldReset = true;
+                resetReason = "Reset requested by counterparty";
             }
         }
 
-        if (IsAcceptor && ResetOnLogon)
-            _state.Reset("ResetOnLogon");
+        if (!shouldReset && IsAcceptor && ResetOnLogon)
+        {
+            shouldReset = true;
+            resetReason = "ResetOnLogon";
+        }
+
+        if (!Verify(logon, false, !shouldReset))
+            return;
+
+        // Don't reset until Verify has passed (i.e. ensure any custom FromAdmin validations run first)
+        if (shouldReset)
+            _state.Reset(resetReason);
+
         if (RefreshOnLogon)
             Refresh();
-
-        if (!Verify(logon, false, true))
-            return;
 
         if (!IsGoodTime(logon))
         {
@@ -796,10 +809,9 @@ public class Session : IDisposable
                 Log.Log(LogLevel.Information, "Got resend request from {BeginSeqNo} to {EndSeqNo}",
                     begSeqNo, endSeqNo);
 
-                if (endSeqNo == 999999 || endSeqNo == 0)
-                {
+                string beginString = resendReq.Header.GetString(Tags.BeginString);
+                if (endSeqNo==0 || (endSeqNo == 999999 && !BeginStringIsFix42OrAbove(beginString)))
                     endSeqNo = _state.NextSenderMsgSeqNum - 1;
-                }
 
                 if (!PersistMessages)
                 {
@@ -831,7 +843,7 @@ public class Session : IDisposable
                         begin = current;
                     }
 
-                    if (IsAdminMessage(msg) && !(ResendSessionLevelRejects && msg.Header.GetString(Tags.MsgType) == MsgType.REJECT))
+                    if (!IsResendable(msg))
                     {
                         if (begin == 0)
                         {
@@ -1358,10 +1370,7 @@ public class Session : IDisposable
         }
         else
         {
-            if (string.CompareOrdinal(beginString, FixValues.BeginString.FIX42) >= 0)
-                endRangeSeqNum = 0;
-            else if (string.CompareOrdinal(beginString, FixValues.BeginString.FIX41) <= 0)
-                endRangeSeqNum = 999999;
+            endRangeSeqNum = BeginStringIsFix42OrAbove(beginString) ? 0ul : 999999ul;
             endChunkSeqNum = endRangeSeqNum;
         }
 
@@ -1631,9 +1640,14 @@ public class Session : IDisposable
         InsertSendingTime(m.Header);
     }
 
-    private bool IsFix42OrAbove() {
-        return SessionID.BeginString == FixValues.BeginString.FIXT11
-            || string.CompareOrdinal(SessionID.BeginString, FixValues.BeginString.FIX42) >= 0;
+    private bool IsFix42OrAbove()
+    {
+        return BeginStringIsFix42OrAbove(SessionID.BeginString);
+    }
+
+    private static bool BeginStringIsFix42OrAbove(string beginString)
+    {
+        return beginString is not (FixValues.BeginString.FIX40 or FixValues.BeginString.FIX41);
     }
 
     protected void InsertSendingTime(FieldMap header)
@@ -1730,10 +1744,20 @@ public class Session : IDisposable
         return false;
     }
 
-    private static bool IsAdminMessage(Message msg)
+    /// <summary>
+    /// True for any admin message type except 'n', or also '3' if ResendSessionLevelRejects is enabled
+    /// </summary>
+    /// <param name="msg"></param>
+    /// <returns></returns>
+    internal bool IsResendable(Message msg)
     {
-        var msgType = msg.Header.GetString(Fields.Tags.MsgType);
-        return AdminMsgTypes.Contains(msgType);
+        string msgType = msg.Header.GetString(Tags.MsgType);
+        return msgType switch
+        {
+            "0" or "A" or "1" or "2" or "4" or "5" => false,
+            "3" => ResendSessionLevelRejects,
+            _ => true
+        };
     }
 
     /// <summary>
