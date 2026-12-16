@@ -1,0 +1,46 @@
+# Fork only: builds master and publishes the packages Tower consumes to the ctsbonds
+# GitHub Packages feed (private). Upstream publishes its own releases to nuget.org.
+
+name: Publish packages
+
+on:
+  push:
+    branches: [ "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-packages
+  cancel-in-progress: false
+
+env:
+  FEED_URL: https://nuget.pkg.github.com/ctsbonds/index.json
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+
+    steps:
+    - uses: actions/checkout@v4
+    - name: Setup .NET
+      uses: actions/setup-dotnet@v4
+      with:
+        dotnet-version: 10.0.x
+    # The run number is the fourth version part (see Directory.Build.targets), so every
+    # publish has a new, higher version and the build and the pack must agree on it.
+    - name: Build
+      run: dotnet build -c Release -p:ForkRevision=${{ github.run_number }}
+    - name: Unit Test
+      run: dotnet test -c Release --no-build --verbosity normal UnitTests
+    - name: Pack
+      run: |
+        dotnet pack QuickFIXn/QuickFix.csproj -c Release --no-build -p:ForkRevision=${{ github.run_number }} -o packages
+        dotnet pack Messages/FIX44/QuickFix.FIX44.csproj -c Release --no-build -p:ForkRevision=${{ github.run_number }} -o packages
+    # GITHUB_TOKEN cannot write to another account's packages, so this is a classic personal
+    # access token with write:packages on ctsbonds. GitHub Packages takes no symbol packages.
+    - name: Push
+      env:
+        PACKAGES_TOKEN: ${{ secrets.CTSBONDS_PACKAGES_TOKEN }}
+      run: dotnet nuget push "packages/*.nupkg" --source "$FEED_URL" --api-key "$PACKAGES_TOKEN" --skip-duplicate

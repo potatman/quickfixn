@@ -8,4 +8,20 @@
   <ItemGroup Condition="'$(MSBuildProjectName)' == 'QuickFix'">
     <InternalsVisibleTo Include="Throughput" />
   </ItemGroup>
+
+  <!--
+    Fork packaging. Upstream owns the QuickFIXn.* package ids on nuget.org, so the fork's packages carry
+    their own prefix and can never be mistaken for, or replaced by, an upstream release.
+    ForkRevision (the publish workflow's run number) becomes the fourth version part: 1.14.1 builds as
+    1.14.1.<revision>, which sorts above the upstream release it is based on.
+  -->
+  <PropertyGroup Condition="$(PackageId.StartsWith('QuickFIXn.'))">
+    <PackageId>Potatman.$(PackageId)</PackageId>
+    <RepositoryUrl>https://github.com/potatman/quickfixn</RepositoryUrl>
+    <PackageRequireLicenseAcceptance>false</PackageRequireLicenseAcceptance>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(ForkRevision)' != '' and $(PackageId.StartsWith('Potatman.'))">
+    <Version>$(Version).$(ForkRevision)</Version>
+    <PackageVersion>$(Version)</PackageVersion>
+  </PropertyGroup>
 </Project>
