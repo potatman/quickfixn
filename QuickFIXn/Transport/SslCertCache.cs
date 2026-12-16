@@ -1,7 +1,10 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
+using System.Threading;
+using Microsoft.Extensions.Logging;
 using QuickFix.Util;
 
 namespace QuickFix.Transport;
@@ -11,7 +14,8 @@ internal static class SslCertCache {
     /// <summary>
     /// Cache loaded certificates since loading a certificate can be a costly operation
     /// </summary>
-    private static readonly Dictionary<string, X509Certificate2> CertificateCache = new ();
+    private static readonly Dictionary<string, X509Certificate2> CertificateCache = new();
+    private static readonly Lock CertificateCacheLock = new();
 
     /// <summary>
     /// Loads the specified certificate given a path, DistinguishedName or subject name
@@ -19,13 +23,11 @@ internal static class SslCertCache {
     /// <param name="name">The certificate path or DistinguishedName/subjectname
     /// if it should be loaded from the personal certificate store.</param>
     /// <param name="password">The certificate password.</param>
-    /// <returns>The specified certificate</returns>
-    internal static X509Certificate2? LoadCertificate(string name, string? password)
+    /// <param name="log">Logger used to report a certificate that could not be loaded.</param>
+    /// <returns>The specified certificate, or null if it could not be loaded (the reason is logged)</returns>
+    internal static X509Certificate2? LoadCertificate(string name, string? password, ILogger log)
     {
-        // TODO: Change _certificateCache's type to ConcurrentDictionary once we start targeting .NET 4,
-        //   then remove this lock and use GetOrAdd function of concurrent dictionary
-        //   e.g.: certificate = _certificateCache.GetOrAdd(name, (key) => LoadCertificateInner(name, password));
-        lock (CertificateCache)
+        lock (CertificateCacheLock)
         {
             if (CertificateCache.TryGetValue(name, out X509Certificate2? certificate))
                 return certificate;
@@ -35,9 +37,8 @@ internal static class SslCertCache {
                 CertificateCache.Add(name, certificate);
 
                 return certificate;
-            } catch (ApplicationException) {
-                // TODO refactor this function+callers to throw an exception up the stack instead of returning null
-                // Callers should log as appropriate
+            } catch (ApplicationException ex) {
+                log.Log(LogLevel.Error, ex, "Unable to load certificate: {Message}", ex.Message);
                 return null;
             }
         }
@@ -63,16 +64,20 @@ internal static class SslCertCache {
 
             string msg =
                 $"Certificate '{name}' could not be loaded from store or path '{Directory.GetCurrentDirectory()}'";
-            Console.WriteLine(msg);
             throw new ApplicationException(msg);
         }
 
-        // TODO: fix .NET 10 deprecations:
-        //   'X509Certificate2.X509Certificate2(string, string?)' is obsolete:
-        //     'Loading certificate data through the constructor or Import is obsolete. Use X509CertificateLoader instead to load certificates.' (https://aka.ms/dotnet-warnings/SYSLIB0057)
-        return password is not null
-                ? new X509Certificate2(name, password)
-                : new X509Certificate2(name);
+        // Public certificate files (DER/PEM, e.g. CA .cer) are not PKCS#12,
+        //   so try those first and fall back to PKCS#12 (PFX) if the file is not a plain certificate.
+        // The PKCS#12 call goes last so its exceptions (e.g. wrong password) surface.
+        try
+        {
+            return X509CertificateLoader.LoadCertificateFromFile(certPath);
+        }
+        catch (CryptographicException)
+        {
+            return X509CertificateLoader.LoadPkcs12FromFile(certPath, password);
+        }
     }
 
     /// <summary>
@@ -83,8 +88,23 @@ internal static class SslCertCache {
     /// <returns>The cert, or null if not found</returns>
     private static X509Certificate2? GetCertificateFromStore(string certName)
     {
-        return GetCertificateFromStoreHelper(certName, new X509Store(StoreLocation.LocalMachine))
-            ?? GetCertificateFromStoreHelper(certName, new X509Store(StoreLocation.CurrentUser));
+        // On Unix-like systems, LocalMachine does not behave like the Windows "My" store.
+        // Opening it can throw e.g. "Unix localMachine x509Store is limited to the root and certificateauthority stores."
+        // For the certificate lookup used here, the CurrentUser store is the portable fallback.
+
+        List<StoreLocation> storeLocs = [];
+        if (OperatingSystem.IsWindows())
+            storeLocs.Add(StoreLocation.LocalMachine);
+        storeLocs.Add(StoreLocation.CurrentUser);
+
+        foreach (StoreLocation loc in storeLocs)
+        {
+            X509Certificate2? cert = GetCertificateFromStoreHelper(certName, new X509Store(loc));
+            if (cert is not null)
+                return cert;
+        }
+
+        return null;
     }
 
     private static X509Certificate2? GetCertificateFromStoreHelper(string certName, X509Store store)
@@ -107,6 +127,15 @@ internal static class SslCertCache {
                 return null;
 
             return currentCerts[0];
+        }
+        catch (CryptographicException)
+        {
+            // Some stores are not available on non-Windows platforms or are restricted by OS policy.
+            return null;
+        }
+        catch (PlatformNotSupportedException)
+        {
+            return null;
         }
         finally
         {
