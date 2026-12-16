@@ -19,6 +19,41 @@ public class DataDictionary_ValidateTests
     }
 
     [Test]
+    public void RepeatingGroupWithoutDictionary_IsNotARepeatedTag()
+    {
+        // What a session with UseDataDictionary=N validates against.
+        DataDictionary noDictionary = new();
+
+        string msgStr = ("8=FIX.4.4|9=0|35=X|34=2|49=sender|52=20110909-09:09:09.999|56=target|" +
+                         "268=2|279=0|269=1|278=E1|270=101.5|279=0|269=1|278=E2|270=99.25|" +
+                         "10=000|").Replace('|', Message.SOH);
+
+        Message msg = new();
+        msg.FromString(msgStr, false, noDictionary, noDictionary, new DefaultMessageFactory());
+
+        Assert.That(msg.RepeatedTags, Is.Not.Empty, "without a dictionary the second entry is parsed as repeated tags");
+        Assert.DoesNotThrow(delegate { DataDictionary.Validate(msg, noDictionary, noDictionary, "FIX.4.4", "X"); });
+        Assert.That(msg.RawMessage, Is.EqualTo(msgStr));
+    }
+
+    [Test]
+    public void RepeatedTagWithDictionary_IsStillRejected()
+    {
+        DataDictionary dd = new();
+        dd.LoadFIXSpec("FIX44");
+
+        string msgStr = ("8=FIX.4.4|9=0|35=B|34=3|49=sender|52=20110909-09:09:09.999|56=target|" +
+                         "148=headline|148=again|33=1|58=line1|" +
+                         "10=000|").Replace('|', Message.SOH);
+
+        Message msg = new();
+        msg.FromString(msgStr, false, dd, dd, new DefaultMessageFactory());
+
+        var ex = Assert.Throws<RepeatedTag>(delegate { DataDictionary.Validate(msg, dd, dd, "FIX.4.4", "B"); });
+        Assert.That(ex!.Field, Is.EqualTo(148));
+    }
+
+    [Test]
     public void TagOutOfOrderTest() {
         DataDictionary dd = new DataDictionary();
         dd.LoadFIXSpec("FIX44");

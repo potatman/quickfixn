@@ -166,7 +166,12 @@ public class DataDictionary
 
     public void Iterate(FieldMap map, string msgType)
     {
-        CheckHasNoRepeatedTags(map);
+        // Fork: with no dictionary loaded (UseDataDictionary=N), a repeating group cannot be told
+        // apart from a repeated tag: every entry after the first is parsed into RepeatedTags.
+        // Rejecting those would reject every message that carries a group, so the check needs a
+        // dictionary. The application reads such a message from Message.RawMessage.
+        if (!string.IsNullOrEmpty(this.Version))
+            CheckHasNoRepeatedTags(map);
 
         // check non-group fields
         int lastField = 0;
