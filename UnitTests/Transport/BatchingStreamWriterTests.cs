@@ -3,6 +3,7 @@ using System.IO;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using NUnit.Framework;
 using QuickFix;
@@ -59,6 +60,17 @@ public class BatchingStreamWriterTests
     }
 
     [Test]
+    public void WriteFailure_WhenTheLogThrows_StillClosesStream()
+    {
+        FailingStream stream = new();
+        BatchingStreamWriter writer = new(stream, new ThrowingLogger());
+        writer.Send("boom");
+
+        Assert.That(stream.Closed.Wait(TimeSpan.FromSeconds(10)), Is.True);
+        Assert.That(SpinWait.SpinUntil(() => !writer.Send("after"), TimeSpan.FromSeconds(10)), Is.True);
+    }
+
+    [Test]
     public void SendBlocksWhileTooMuchIsPending()
     {
         GatedStream stream = new();
@@ -95,6 +107,17 @@ public class BatchingStreamWriterTests
             Gate.Wait();
             lock (this) base.Write(buffer);
         }
+    }
+
+    /// <summary>
+    /// Behaves like a log whose session is already disposed
+    /// </summary>
+    private sealed class ThrowingLogger : ILogger
+    {
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
+            Func<TState, Exception?, string> formatter) => throw new ObjectDisposedException("log");
     }
 
     private sealed class FailingStream : MemoryStream

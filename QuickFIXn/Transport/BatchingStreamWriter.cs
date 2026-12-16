@@ -87,7 +87,10 @@ internal sealed class BatchingStreamWriter : IDisposable
                     _closed = true;
                     Monitor.PulseAll(_lock);
                 }
-                _log.Log(LogLevel.Error, e, "Error writing to socket; closing connection");
+                // An exception that escapes this thread ends the process, and a log can throw
+                // (a FileLog does once its session is disposed).
+                try { _log.Log(LogLevel.Error, e, "Error writing to socket; closing connection"); }
+                catch (Exception) { /* nowhere left to report it */ }
                 try { _stream.Close(); } catch (Exception) { /* already broken */ }
                 return;
             }
